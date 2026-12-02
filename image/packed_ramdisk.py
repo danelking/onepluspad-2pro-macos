@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Lossless zero-page packing for the DarwinBoot DBRDISK1 input format."""
 import argparse
+import errno
 import hashlib
 from pathlib import Path
 import struct
@@ -111,7 +112,11 @@ def data_ranges(stream, logical):
     while position < logical:
         try:
             start = os.lseek(fd, position, os.SEEK_DATA)
-        except OSError:
+        except OSError as error:
+            if error.errno == errno.ENXIO:
+                return
+            raise
+        if start >= logical:
             return
         end = min(os.lseek(fd, start, os.SEEK_HOLE), logical)
         yield start, end

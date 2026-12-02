@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import struct
 import subprocess
+import tempfile
 import uuid
 import tomllib
 
@@ -18,6 +20,11 @@ def prepare_scanner(work):
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     project = Path(__file__).resolve().parents[1]
+    if platform.system() == 'Darwin':
+        scanner = work / 'macho-inventory-macos'
+        subprocess.run(['xcrun', 'clang', '-O2', project / 'image/macho_inventory.c',
+                        '-o', scanner], check=True)
+        return scanner
     image = tomllib.loads((project / 'pins/kernel-build.lock.toml').read_text())['container']['image']
     subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
                     '--memory', '2g', '--cpus', '2', '-v', f'{project}:/project:ro', '-v', f'{work}:/work', image,
@@ -82,11 +89,14 @@ def root_windows(path):
     if magic != b'SHNGROOT' or version != 1 or count != 2 or total != Path(path).stat().st_size:
         raise ValueError('Expected the assembled OS/SystemOS root image')
     result = []
-    for i in range(count):
+    end = 4096
+    for i, expected in enumerate(('OS', 'SystemOS')):
         name, offset, size = struct.unpack_from('<32sQQ', h, 24 + 128*i)
-        if offset + size > total:
-            raise ValueError('Root window outside image')
-        result.append((name.rstrip(b'\0').decode(), offset, size))
+        if (name.rstrip(b'\0') != expected.encode() or not size or size % 4096
+            or offset % 4096 or offset < end or offset + size > total):
+            raise ValueError(f'Invalid {expected} window in root image')
+        result.append((expected, offset, size))
+        end = offset + size
     return result
 
 
@@ -94,21 +104,33 @@ def file_sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
 
 
-def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None):
-    work = Path(work); work.mkdir(parents=True, exist_ok=True)
-    packed = [('Data', data_seed)] + ([('Project', project_image)] if project_image else [])
-    unpacked = []
-    for name, source in packed:
-        target = work / f'scan-{name.lower()}.img'
-        logical, extents = regions(Path(source).read_bytes())
-        with target.open('wb') as f:
-            f.truncate(logical)
-            for offset, block in extents:
-                f.seek(offset); f.write(block)
-        unpacked.append(target)
-    windows = [] if root_inventory else root_windows(root_image)
-    disks = [(root_image, False) for _ in windows] + [(p, False) for p in unpacked]
-    labels = [name for name, _, _ in windows] + [name for name, _ in packed]
+def darwin_inventory(root_image, windows, named_seeds, work, scanner):
+    from apfs_darwin import copy_window, mount_readonly
+
+    records = []
+    with tempfile.TemporaryDirectory(prefix='apfs-inventory-', dir=work) as temp:
+        temp = Path(temp)
+        sources = []
+        for name, offset, size in windows:
+            image = temp / f'{name}.img'
+            copy_window(root_image, offset, size, image)
+            sources.append((name, image))
+        for name, source in [*sources, *named_seeds]:
+            inventory = temp / f'{name}.inventory'
+            with mount_readonly(source, temp / name) as mount, inventory.open('xb') as output:
+                subprocess.run([scanner, mount], check=True, stdout=output)
+            prefix = f'{mount}/'
+            for entry in inventory_records(inventory):
+                if not entry['path'].startswith(prefix):
+                    raise ValueError(f'{name}: inventory path outside the mounted image')
+                entry['path'] = f'/image/{name}/' + entry['path'][len(prefix):]
+                records.append(entry)
+    return records
+
+
+def linux_inventory(root_image, windows, named_seeds, work, scanner):
+    labels = [name for name, _, _ in windows] + [name for name, _ in named_seeds]
+    disks = [(root_image, False) for _ in windows] + [(p, False) for _, p in named_seeds]
     outputs = [work / (name + '.inventory') for name in labels]
     for p in outputs:
         with p.open('wb') as f:
@@ -131,9 +153,25 @@ def scan(root_image, data_seed, work, scanner, root_inventory=None, project_imag
                     timeout=1800, ranges={i: (off, size) for i, (_, off, size) in enumerate(windows)})
     finally:
         apfs_vm._binaries = original
-        for target in unpacked:
-            target.unlink(missing_ok=True)
-    records = [r for p in outputs for r in inventory_records(p)]
+    return [r for p in outputs for r in inventory_records(p)]
+
+
+def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None):
+    work = Path(work); work.mkdir(parents=True, exist_ok=True)
+    packed = [('Data', data_seed)] + ([('Project', project_image)] if project_image else [])
+    windows = [] if root_inventory else root_windows(root_image)
+    inventory = darwin_inventory if platform.system() == 'Darwin' else linux_inventory
+    with tempfile.TemporaryDirectory(prefix='inventory-seeds-', dir=work) as temp:
+        named_seeds = []
+        for name, source in packed:
+            target = Path(temp) / f'{name}.img'
+            logical, extents = regions(Path(source).read_bytes())
+            with target.open('xb') as f:
+                f.truncate(logical)
+                for offset, block in extents:
+                    f.seek(offset); f.write(block)
+            named_seeds.append((name, target))
+        records = inventory(root_image, windows, named_seeds, work, scanner)
     if root_inventory:
         root = json.loads(Path(root_inventory).read_text())
         st = Path(root_image).stat()
@@ -279,9 +317,10 @@ def main():
         inventory = json.loads(a.inventory.read_text())
         gate(inventory, a.root_image, a.data_seed, [], a.project_image)
     else:
-        if not a.work or not a.scanner:
-            p.error('scanning requires --work and --scanner')
-        inventory = scan(a.root_image, a.data_seed, a.work, a.scanner, a.root_inventory, a.project_image)
+        if not a.work or (not a.scanner and platform.system() != 'Darwin'):
+            p.error('scanning requires --work and, outside macOS, --scanner')
+        scanner = a.scanner or prepare_scanner(a.work)
+        inventory = scan(a.root_image, a.data_seed, a.work, scanner, a.root_inventory, a.project_image)
     if a.write_trustcache:
         if not a.base_trustcache:
             p.error('--write-trustcache requires --base-trustcache')

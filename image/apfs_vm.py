@@ -19,6 +19,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -60,7 +61,10 @@ class Tools:
         pin = self.lock[name]
         tree = self.work / f'{name}-{pin["commit"][:8]}'
         stamp = tree / '.pinned'
-        patch_ids = [sha256_file(HERE / p) for p in pin.get('patches', [])]
+        patches = [*pin.get('patches', [])]
+        if sys.platform == 'darwin':
+            patches.extend(pin.get('darwin_patches', []))
+        patch_ids = [sha256_file(HERE / p) for p in patches]
         identity = '\n'.join([pin['commit'], *patch_ids])
         if stamp.is_file() and stamp.read_text() == identity:
             return tree
@@ -81,7 +85,7 @@ class Tools:
             head = subprocess.check_output(['git', '-C', tree, 'rev-parse', 'HEAD'], text=True).strip()
             if head != pin['commit']:
                 raise Failed(f'{name}: checked out {head}, pinned {pin["commit"]}')
-        for patch in pin.get('patches', []):
+        for patch in patches:
             run(['patch', '-s', '-p1', '-d', tree, '-i', HERE / patch])
         stamp.write_text(identity)
         return tree

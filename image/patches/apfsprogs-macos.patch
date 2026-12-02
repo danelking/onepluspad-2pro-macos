@@ -1,0 +1,85 @@
+Support the pinned APFS formatter on Darwin for regular image files.
+
+--- a/include/apfs/types.h
++++ b/include/apfs/types.h
+@@ -8,7 +8,14 @@
+ #define _TYPES_H
+ 
+ #define __CHECK_ENDIAN__ /* Required by linux/types.h when running sparse */
++#ifdef __APPLE__
++#include <stdint.h>
++typedef uint16_t __le16;
++typedef uint32_t __le32, __be32;
++typedef uint64_t __le64;
++#else
+ #include <linux/types.h>
++#endif
+ 
+ #include <stdbool.h>
+ #include <stddef.h>
+--- a/mkapfs/mkapfs.c
++++ b/mkapfs/mkapfs.c
+@@ -2,7 +2,11 @@
+  * Copyright (C) 2019 Ernesto A. Fernández <ernesto.mnd.fernandez@gmail.com>
+  */
+ 
++#ifndef __APPLE__
+ #include <linux/fs.h>
++#else
++#include <uuid/uuid.h>
++#endif
+ #include <stdarg.h>
+ #include <sys/ioctl.h>
+ #include <sys/types.h>
+@@ -74,7 +78,6 @@
+ static u64 get_device_size(int device_fd, unsigned int blocksize)
+ {
+ 	struct stat buf;
+-	u64 size;
+ 
+ 	if (fstat(device_fd, &buf))
+ 		system_error();
+@@ -82,9 +85,14 @@
+ 	if ((buf.st_mode & S_IFMT) == S_IFREG)
+ 		return buf.st_size / blocksize;
+ 
++#ifdef __APPLE__
++	fatal("macOS formatting requires a regular image file");
++#else
++	u64 size;
+ 	if (ioctl(device_fd, BLKGETSIZE64, &size))
+ 		system_error();
+ 	return size / blocksize;
++#endif
+ }
+ 
+ static u64 get_main_device_size(unsigned int blocksize)
+@@ -107,13 +115,18 @@
+ static char *get_random_uuid(void)
+ {
+ 	char *uuid;
+-	ssize_t ret;
+ 
+ 	/* Length of a null-terminated UUID standard format string */
+ 	uuid = malloc(37);
+ 	if (!uuid)
+ 		system_error();
+ 
++#ifdef __APPLE__
++	uuid_t id;
++	uuid_generate_random(id);
++	uuid_unparse_lower(id, uuid);
++#else
++	ssize_t ret;
+ 	/* Linux provides randomly generated UUIDs at /proc */
+ 	do {
+ 		int uuid_fd;
+@@ -131,6 +144,8 @@
+ 
+ 	/* Put a null-termination, just in case */
+ 	uuid[36] = 0;
++
++#endif
+ 	return uuid;
+ }
+ 

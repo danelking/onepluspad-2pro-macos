@@ -17,6 +17,7 @@ commit = "1bd1c1c2140d13d1b6d2e03379316572bee70aa3"
 archive_sha256 = "6055716b3c3f8a6db71b899a7b9340ecf801c24f06ba86e30c0a6129beb3e546"
 archive_env = "APFSPROGS_ARCHIVE"
 patches = ["patches/apfsprogs-root-owner.patch"]
+darwin_patches = ["patches/apfsprogs-macos.patch"]
 
 [guest]
 release = "6.14.0-29-generic"

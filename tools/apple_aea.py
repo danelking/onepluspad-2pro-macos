@@ -8,7 +8,8 @@ The archive key is wrapped for Apple's published FCS key (HPKE, RFC 9180,
 DHKEM(P-256, HKDF-SHA256)/HKDF-SHA256/AES-256-GCM). The FCS key is fetched
 from the Apple URL named in the archive's own metadata (or read from a file
 saved by an earlier run). Every root header, cluster header and segment is
-authenticated before it is used; LZFSE segments are decoded by liblzfse.
+authenticated before it is used; LZFSE segments use Apple's Compression
+library on macOS and liblzfse on other hosts.
 """
 
 import base64
@@ -18,7 +19,9 @@ import hashlib
 import hmac
 import json
 import os
+import ssl
 import struct
+import sys
 import threading
 import urllib.parse
 import urllib.request
@@ -54,6 +57,14 @@ class AppleRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         official(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def apple_opener():
+    context = ssl.create_default_context()
+    # A standalone Python framework on macOS may have no OpenSSL trust store configured.
+    if sys.platform == "darwin" and not context.cert_store_stats()["x509_ca"]:
+        context.load_verify_locations("/etc/ssl/cert.pem")
+    return urllib.request.build_opener(AppleRedirect(), urllib.request.HTTPSHandler(context=context)).open
 
 
 def _extract(salt, ikm):
@@ -114,6 +125,24 @@ def _mac(key, data, salt=b""):
 
 class _Lzfse:
     def __init__(self):
+        args = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
+                ctypes.c_size_t, ctypes.c_void_p]
+        if sys.platform == "darwin":
+            lib = ctypes.CDLL("/usr/lib/libcompression.dylib")
+            algorithm = 0x801  # COMPRESSION_LZFSE in <compression.h>
+            decode = lib.compression_decode_buffer
+            decode.restype = ctypes.c_size_t
+            decode.argtypes = args + [ctypes.c_int]
+            scratch_size = lib.compression_decode_scratch_buffer_size
+            scratch_size.restype = ctypes.c_size_t
+            scratch_size.argtypes = [ctypes.c_int]
+            self.decode = lambda *buffers: decode(*buffers, algorithm)
+            self.scratch_size = lambda: scratch_size(algorithm)
+        else:
+            self.load_liblzfse(args)
+        self.local = threading.local()
+
+    def load_liblzfse(self, args):
         name = ctypes.util.find_library("lzfse") or "liblzfse.so.1"
         try:
             lib = ctypes.CDLL(name)
@@ -121,11 +150,9 @@ class _Lzfse:
             raise Invalid("liblzfse is not installed (Debian/Ubuntu: liblzfse1)") from exc
         self.decode = lib.lzfse_decode_buffer
         self.decode.restype = ctypes.c_size_t
-        self.decode.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
-                                ctypes.c_size_t, ctypes.c_void_p]
+        self.decode.argtypes = args
         self.scratch_size = lib.lzfse_decode_scratch_size
         self.scratch_size.restype = ctypes.c_size_t
-        self.local = threading.local()
 
     def __call__(self, data, size):
         local = self.local
@@ -162,7 +189,7 @@ def metadata(path):
 def fcs_key_pem(values, opener=None):
     """The PEM of the FCS private key the archive's metadata names (fetched from Apple)."""
     url = official(values["com.apple.wkms.fcs-key-url"].decode())
-    opener = opener or urllib.request.build_opener(AppleRedirect()).open
+    opener = opener or apple_opener()
     with opener(urllib.request.Request(url, headers={"Accept-Encoding": "identity"}),
                 timeout=60) as reply:
         official(reply.geturl())

@@ -51,7 +51,7 @@ CHUNK = 32 << 20
 PIECE = 1 << 20
 SMALL = 64 << 20
 RETRIES = 12
-OPENER = urllib.request.build_opener(apple_aea.AppleRedirect()).open
+OPENER = apple_aea.apple_opener()
 
 
 class Failed(Exception):

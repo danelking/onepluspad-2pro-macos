@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Extract the pinned Apple SDKs into an inputs directory on Linux, from the official archives.
+"""Extract the pinned Apple SDKs into an inputs directory from the official archives.
 
 An Xcode .xip and an installer .pkg are both xar archives. The member holding the files (Content in a
 .xip, Payload in a .pkg) is a pbzx stream: 16 MiB pieces of an odc cpio archive, each XZ-compressed or
-stored. The pieces are decompressed in parallel and streamed through GNU cpio, which keeps only the SDK
+stored. The pieces are decompressed in parallel and streamed through cpio, which keeps only the SDK
 directories. As in the build, an SDK is accepted by the SHA-256 of its SDKSettings.json
 (pins/kernel-build.lock.toml); one that does not match is reported and discarded.
 
@@ -82,7 +82,11 @@ def inflate(data):
 
 def extract(archive, patterns, directory):
     workers = os.cpu_count() or 4
-    command = ['cpio', '-i', '-d', '--quiet', '--no-absolute-filenames', *patterns]
+    # BSD cpio rejects unsafe paths by default, and does not recognize the GNU flag.
+    if sys.platform == 'darwin':
+        command = ['/usr/bin/cpio', '-i', '-d', '--quiet', *patterns]
+    else:
+        command = ['cpio', '-i', '-d', '--quiet', '--no-absolute-filenames', *patterns]
     with archive.open('rb') as stream, ThreadPoolExecutor(workers) as pool, \
             subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE) as cpio:
         try:
@@ -114,7 +118,7 @@ def main():
     args = parser.parse_args()
     inputs = args.inputs.resolve()
     inputs.mkdir(parents=True, exist_ok=True)
-    if not shutil.which('cpio'):
+    if sys.platform != 'darwin' and not shutil.which('cpio'):
         sys.exit('GNU cpio is needed (Debian/Ubuntu package cpio)')
     wanted = {}
     for key, xcode in SDKS:

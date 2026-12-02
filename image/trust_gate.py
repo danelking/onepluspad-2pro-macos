@@ -108,8 +108,11 @@ def darwin_inventory(root_image, windows, named_seeds, work, scanner):
     from apfs_darwin import copy_window, mount_readonly
 
     records = []
-    with tempfile.TemporaryDirectory(prefix='apfs-inventory-', dir=work) as temp:
+    # DiskImages cannot mount onto some external work volumes, including APFS with ownership disabled.
+    with (tempfile.TemporaryDirectory(prefix='apfs-inventory-', dir=work) as temp,
+          tempfile.TemporaryDirectory(prefix='apfs-mounts-', dir='/private/tmp') as mount_directory):
         temp = Path(temp)
+        mounts = Path(mount_directory)
         sources = []
         for name, offset, size in windows:
             image = temp / f'{name}.img'
@@ -117,7 +120,7 @@ def darwin_inventory(root_image, windows, named_seeds, work, scanner):
             sources.append((name, image))
         for name, source in [*sources, *named_seeds]:
             inventory = temp / f'{name}.inventory'
-            with mount_readonly(source, temp / name) as mount, inventory.open('xb') as output:
+            with mount_readonly(source, mounts / name) as mount, inventory.open('xb') as output:
                 subprocess.run([scanner, mount], check=True, stdout=output)
             prefix = f'{mount}/'
             for entry in inventory_records(inventory):
